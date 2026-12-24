@@ -120,6 +120,7 @@ export default function SettingsPage() {
       // Keep the cached display name in step
       const cached = JSON.parse(localStorage.getItem('library_user') || '{}')
       localStorage.setItem('library_user', JSON.stringify({ ...cached, username: payload.user.username }))
+      window.dispatchEvent(new Event('library-user-updated'))
 
       setCurrentUser(payload.user)
       toast.success('Username updated successfully!')

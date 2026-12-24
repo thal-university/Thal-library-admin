@@ -12,12 +12,44 @@ export default function DashboardLayout({ children }) {
   const current = NAVIGATION.find((item) => isActive(pathname, item.href))
 
   useEffect(() => {
-    // Display name only; the signed httpOnly cookie is what authorises requests
+    // Show the cached name instantly, then replace it with the live record from the database
     try {
       const saved = JSON.parse(localStorage.getItem('library_user') || 'null')
-      if (saved) setUser({ name: saved.name || 'Admin', username: saved.username })
+      if (saved) setUser({ name: saved.name || saved.username || 'Admin', username: saved.username })
     } catch {}
-  }, [])
+
+    let cancelled = false
+
+    async function loadUser() {
+      try {
+        const response = await fetch('/api/account', { cache: 'no-store' })
+
+        if (response.status === 401 || response.status === 404) {
+          localStorage.removeItem('library_user')
+          router.push('/')
+          return
+        }
+
+        if (!response.ok) return
+
+        const { user: dbUser } = await response.json()
+        if (cancelled || !dbUser) return
+
+        setUser({ name: dbUser.name || dbUser.username || 'Admin', username: dbUser.username })
+        localStorage.setItem('library_user', JSON.stringify(dbUser))
+      } catch (error) {
+        console.error('Failed to load signed-in user:', error)
+      }
+    }
+
+    loadUser()
+    // Settings page fires this after changing the account, so the header/sidebar refresh
+    window.addEventListener('library-user-updated', loadUser)
+    return () => {
+      cancelled = true
+      window.removeEventListener('library-user-updated', loadUser)
+    }
+  }, [router])
 
   useEffect(() => {
     if (!drawerOpen) return
