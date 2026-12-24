@@ -1,7 +1,7 @@
 import { NextResponse } from 'next/server'
 import { getSupabaseAdmin } from '@/lib/supabaseAdmin'
 import { requireSession } from '@/lib/session'
-import { today } from '@/lib/loans'
+import { today, LOAN_DAYS, daysBetween } from '@/lib/loans'
 import { attachBooks, ACTIVE_STATUSES, ARCHIVED_STATUSES } from '@/lib/reservationsServer'
 
 /**
@@ -119,6 +119,13 @@ export async function POST(request) {
     if (dueDate && new Date(dueDate) < new Date(issueDate)) {
       return NextResponse.json(
         { error: 'Due date cannot be earlier than the issue date' },
+        { status: 400 }
+      )
+    }
+
+    if (status === 'confirmed' && daysBetween(issueDate, dueDate) > LOAN_DAYS) {
+      return NextResponse.json(
+        { error: `A book can be issued for at most ${LOAN_DAYS} days` },
         { status: 400 }
       )
     }

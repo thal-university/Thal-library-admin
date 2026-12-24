@@ -1,7 +1,7 @@
 'use client'
 import { useEffect, useState } from 'react'
 import { supabase } from '@/lib/supabase'
-import { createReservation, searchPeople, formatMoney, today } from '@/lib/librarySettings'
+import { createReservation, searchPeople, formatMoney, formatDate, today, LOAN_DAYS, addDays } from '@/lib/librarySettings'
 import { Search, X, BookOpen, CheckCircle, CalendarDays, Loader2 } from 'lucide-react'
 import toast from 'react-hot-toast'
 import { Pill, ui } from '@/components/ui/glass'
@@ -30,7 +30,7 @@ export default function ReserveBookModal({ settings, onClose, onCreated }) {
   const [reserver, setReserver] = useState({ id: null, reserver_id: '', reserver_name: '' })
 
   const [issueDate, setIssueDate] = useState(today())
-  const [dueDate, setDueDate] = useState('')
+  const [dueDate, setDueDate] = useState(addDays(today(), LOAN_DAYS))
   const [saving, setSaving] = useState(false)
 
   // Debounced book search
@@ -144,6 +144,11 @@ export default function ReserveBookModal({ settings, onClose, onCreated }) {
 
     if (new Date(dueDate) < new Date(issueDate)) {
       toast.error('Due date cannot be earlier than the issue date')
+      return
+    }
+
+    if (dueDate > addDays(issueDate, LOAN_DAYS)) {
+      toast.error(`A book can be issued for at most ${LOAN_DAYS} days (due by ${formatDate(addDays(issueDate, LOAN_DAYS))})`)
       return
     }
 
@@ -386,7 +391,10 @@ export default function ReserveBookModal({ settings, onClose, onCreated }) {
                     type="date"
                     required
                     value={issueDate}
-                    onChange={(e) => setIssueDate(e.target.value)}
+                    onChange={(e) => {
+                      setIssueDate(e.target.value)
+                      setDueDate(addDays(e.target.value, LOAN_DAYS))
+                    }}
                     className={ui.input}
                   />
                 </div>
@@ -396,6 +404,7 @@ export default function ReserveBookModal({ settings, onClose, onCreated }) {
                     type="date"
                     required
                     min={issueDate || undefined}
+                    max={issueDate ? addDays(issueDate, LOAN_DAYS) : undefined}
                     value={dueDate}
                     onChange={(e) => setDueDate(e.target.value)}
                     className={ui.input}

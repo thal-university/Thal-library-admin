@@ -18,7 +18,9 @@ import {
   DEFAULT_SETTINGS,
   formatDate,
   formatMoney,
-  today
+  today,
+  LOAN_DAYS,
+  addDays
 } from '@/lib/librarySettings'
 import {
   CAMPUSES,
@@ -294,7 +296,7 @@ export default function BooksPage() {
     if (book.status === 'Available') {
       setBookToAllocate(book)
       setReserverInfo({ reserver_name: '', reserver_id: '', reserver_role: 'student' })
-      setAllocationDates({ issue_date: today(), due_date: '' })
+      setAllocationDates({ issue_date: today(), due_date: addDays(today(), LOAN_DAYS) })
       setShowAllocationModal(true)
       return
     }
@@ -337,6 +339,11 @@ export default function BooksPage() {
 
     if (new Date(dueDate) < new Date(issueDate)) {
       toast.error('Due date cannot be earlier than the issue date')
+      return
+    }
+
+    if (dueDate > addDays(issueDate, LOAN_DAYS)) {
+      toast.error(`A book can be issued for at most ${LOAN_DAYS} days (due by ${formatDate(addDays(issueDate, LOAN_DAYS))})`)
       return
     }
 
@@ -1683,7 +1690,7 @@ export default function BooksPage() {
                     type="date"
                     required
                     value={allocationDates.issue_date}
-                    onChange={(e) => setAllocationDates({ ...allocationDates, issue_date: e.target.value })}
+                    onChange={(e) => setAllocationDates({ issue_date: e.target.value, due_date: addDays(e.target.value, LOAN_DAYS) })}
                     className={ui.input}
                   />
                 </div>
@@ -1693,6 +1700,7 @@ export default function BooksPage() {
                     type="date"
                     required
                     min={allocationDates.issue_date || undefined}
+                    max={allocationDates.issue_date ? addDays(allocationDates.issue_date, LOAN_DAYS) : undefined}
                     value={allocationDates.due_date}
                     onChange={(e) => setAllocationDates({ ...allocationDates, due_date: e.target.value })}
                     className={ui.input}

@@ -1,7 +1,7 @@
 import { NextResponse } from 'next/server'
 import { getSupabaseAdmin } from '@/lib/supabaseAdmin'
 import { requireSession } from '@/lib/session'
-import { DEFAULT_SETTINGS, calculateFine, today } from '@/lib/loans'
+import { DEFAULT_SETTINGS, calculateFine, today, LOAN_DAYS, daysBetween, extensionCheck } from '@/lib/loans'
 
 /**
  * PATCH /api/reservations/[id] — move a reservation through its lifecycle.
@@ -12,6 +12,7 @@ import { DEFAULT_SETTINGS, calculateFine, today } from '@/lib/loans'
  *                                                sets status 'returned', book 'Available', records the fine
  *   cancel         -> {}                         archives the row, book back to 'Available'
  *   mark-fine-paid -> { paid_on? }               records the fine as collected
+ *   extend         -> {}                         adds LOAN_DAYS to the due date (on or before it)
  */
 export async function PATCH(request, { params }) {
   const { response: authError } = await requireSession()
@@ -49,6 +50,8 @@ export async function PATCH(request, { params }) {
         return await cancelReservation(supabase, reservation)
       case 'mark-fine-paid':
         return await markFinePaid(supabase, reservation, body)
+      case 'extend':
+        return await extendReservation(supabase, reservation)
       default:
         return NextResponse.json({ error: `Unknown action "${body.action}"` }, { status: 400 })
     }
@@ -105,6 +108,13 @@ async function confirmReservation(supabase, reservation, body, settings) {
   if (new Date(dueDate) < new Date(issueDate)) {
     return NextResponse.json(
       { error: 'Due date cannot be earlier than the issue date' },
+      { status: 400 }
+    )
+  }
+
+  if (daysBetween(issueDate, dueDate) > LOAN_DAYS) {
+    return NextResponse.json(
+      { error: `A book can be issued for at most ${LOAN_DAYS} days` },
       { status: 400 }
     )
   }
@@ -229,6 +239,31 @@ async function cancelReservation(supabase, reservation) {
   }
 
   return NextResponse.json({ reservation: data })
+}
+
+/** Give the borrower another LOAN_DAYS, counted from the current due date. */
+async function extendReservation(supabase, reservation) {
+  const check = extensionCheck(reservation, today())
+  if (!check.ok) {
+    return NextResponse.json({ error: check.reason }, { status: 409 })
+  }
+
+  const { data, error } = await supabase
+    .from('reservations')
+    .update({ due_date: check.newDueDate, updated_at: new Date().toISOString() })
+    .eq('id', reservation.id)
+    // Only if nobody changed the loan in the meantime
+    .eq('due_date', reservation.due_date)
+    .eq('status', 'confirmed')
+    .select()
+    .maybeSingle()
+
+  if (error) throw error
+  if (!data) {
+    return NextResponse.json({ error: 'This loan changed meanwhile. Refresh and try again.' }, { status: 409 })
+  }
+
+  return NextResponse.json({ reservation: data, previous_due_date: reservation.due_date })
 }
 
 async function markFinePaid(supabase, reservation, body = {}) {

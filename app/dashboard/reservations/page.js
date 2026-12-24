@@ -1,7 +1,7 @@
 'use client'
 import { useEffect, useState } from 'react'
 import Loader from '@/components/Loader'
-import { BookMarked, Search, X, CheckCircle, AlertTriangle, Filter, CalendarDays, Undo2, Plus, Clock } from 'lucide-react'
+import { BookMarked, Search, X, CheckCircle, AlertTriangle, Filter, CalendarDays, CalendarPlus, Undo2, Plus, Clock } from 'lucide-react'
 import toast from 'react-hot-toast'
 import {
   getLibrarySettings,
@@ -11,7 +11,10 @@ import {
   calculateFine,
   formatDate,
   formatMoney,
-  today
+  today,
+  LOAN_DAYS,
+  addDays,
+  extensionCheck
 } from '@/lib/librarySettings'
 import ReserveBookModal from '@/components/ReserveBookModal'
 import { GlassCard, EmptyState, Pill, StatCard, ui } from '@/components/ui/glass'
@@ -62,6 +65,8 @@ export default function ReservationsPage() {
   const [fineAmount, setFineAmount] = useState('0')
   const [finePaid, setFinePaid] = useState(false)
   const [showReserveModal, setShowReserveModal] = useState(false)
+  const [showExtendModal, setShowExtendModal] = useState(false)
+  const [extending, setExtending] = useState(false)
 
   useEffect(() => {
     fetchReservations()
@@ -140,6 +145,11 @@ export default function ReservationsPage() {
         return
       }
 
+      if (dueDate > addDays(issueDate, LOAN_DAYS)) {
+        toast.error(`A book can be issued for at most ${LOAN_DAYS} days (due by ${formatDate(addDays(issueDate, LOAN_DAYS))})`)
+        return
+      }
+
       await updateReservation(reservation.id, 'confirm', {
         issue_date: issueDate,
         due_date: dueDate
@@ -167,9 +177,9 @@ export default function ReservationsPage() {
   async function openConfirmModal(reservation) {
     setSelectedReservation(reservation)
 
-    // Issue today by default; the admin picks how long the loan runs
+    // Issue today, due LOAN_DAYS later by default (the most a loan may run)
     setIssueDate(today())
-    setDueDate('')
+    setDueDate(addDays(today(), LOAN_DAYS))
 
     // Warn if this borrower already has a book out
     const alreadyOut = reservations.find(
@@ -178,6 +188,33 @@ export default function ReservationsPage() {
     setExistingReservation(alreadyOut || null)
 
     setShowConfirmModal(true)
+  }
+
+  function openExtendModal(reservation) {
+    const check = extensionCheck(reservation)
+    if (!check.ok) {
+      toast.error(check.reason, { duration: 6000 })
+      return
+    }
+    setSelectedReservation(reservation)
+    setShowExtendModal(true)
+  }
+
+  async function handleExtend(reservation) {
+    if (extending) return
+    setExtending(true)
+    try {
+      const { reservation: updated } = await updateReservation(reservation.id, 'extend')
+      toast.success(`Extended: ${reservation.reserver_name} now returns it by ${formatDate(updated.due_date)}.`, { duration: 6000 })
+      setShowExtendModal(false)
+      setSelectedReservation(null)
+      fetchReservations()
+    } catch (error) {
+      console.error('Error extending loan:', error)
+      toast.error(`Could not extend: ${error.message}`, { duration: 6000 })
+    } finally {
+      setExtending(false)
+    }
   }
 
   function openReturnModal(reservation) {
@@ -492,6 +529,15 @@ export default function ReservationsPage() {
                         <CheckCircle className="size-4" />
                       </button>
                     )}
+                    {reservation.status === 'confirmed' && extensionCheck(reservation).ok && (
+                      <button
+                        onClick={() => openExtendModal(reservation)}
+                        className={cn(ui.iconBtn, 'bg-sky-500/10 text-sky-600 hover:bg-sky-500/20 hover:text-sky-700')}
+                        title={`Extend ${LOAN_DAYS} more days`}
+                      >
+                        <CalendarPlus className="size-4" />
+                      </button>
+                    )}
                     {reservation.status === 'confirmed' && (
                       <button
                         onClick={() => openReturnModal(reservation)}
@@ -690,6 +736,15 @@ export default function ReservationsPage() {
                             <CheckCircle className="size-4" />
                           </button>
                         )}
+                        {reservation.status === 'confirmed' && extensionCheck(reservation).ok && (
+                          <button
+                            onClick={() => openExtendModal(reservation)}
+                            className={cn(ui.iconBtn, 'text-sky-600 hover:bg-sky-500/10 hover:text-sky-700')}
+                            title={`Extend ${LOAN_DAYS} more days`}
+                          >
+                            <CalendarPlus className="size-4" />
+                          </button>
+                        )}
                         {reservation.status === 'confirmed' && (
                           <button
                             onClick={() => openReturnModal(reservation)}
@@ -787,7 +842,10 @@ export default function ReservationsPage() {
                       type="date"
                       required
                       value={issueDate}
-                      onChange={(e) => setIssueDate(e.target.value)}
+                      onChange={(e) => {
+                        setIssueDate(e.target.value)
+                        setDueDate(addDays(e.target.value, LOAN_DAYS))
+                      }}
                       className={ui.input}
                     />
                   </div>
@@ -798,13 +856,14 @@ export default function ReservationsPage() {
                       required
                       value={dueDate}
                       min={issueDate || undefined}
+                      max={issueDate ? addDays(issueDate, LOAN_DAYS) : undefined}
                       onChange={(e) => setDueDate(e.target.value)}
                       className={ui.input}
                     />
                   </div>
                 </div>
                 <p className="mt-2 text-[11px] text-ink-muted">
-                  Pick when the book is due back. Every day past it is fined{' '}
+                  A book is issued for at most {LOAN_DAYS} days; it can be extended by {LOAN_DAYS} more on or before the due date. Every day past it is fined{' '}
                   <span className="font-semibold text-ink">{formatMoney(settings.fine_per_day, settings)}</span>.
                 </p>
               </div>
@@ -989,6 +1048,74 @@ export default function ReservationsPage() {
                   className={cn(ui.btnPrimary, 'flex-1')}
                 >
                   Confirm Return
+                </button>
+              </div>
+            </div>
+          </div>
+        )
+      })()}
+
+      {/* Extend Modal */}
+      {showExtendModal && selectedReservation && (() => {
+        const check = extensionCheck(selectedReservation)
+        return (
+          <div className="fixed inset-0 z-50 flex items-center justify-center p-4">
+            <div className="fade-in absolute inset-0 bg-navy-900/30 backdrop-blur-[3px]" />
+            <div className="glass-strong pop-in relative flex max-h-[90vh] w-full max-w-md flex-col rounded-[22px]">
+              <div className="flex items-center gap-3 border-b border-glass-line px-5 py-3.5">
+                <span className="grid size-9 shrink-0 place-items-center rounded-xl bg-sky-500/10 text-sky-600">
+                  <CalendarPlus className="size-[18px]" />
+                </span>
+                <div>
+                  <h3 className="text-[15px] font-semibold text-heading">Extend Loan</h3>
+                  <p className="text-[12px] text-ink-muted">Give {LOAN_DAYS} more days with the same book</p>
+                </div>
+              </div>
+
+              <div className="space-y-3 px-5 py-4">
+                <div className="rounded-xl border border-glass-line bg-surface/60 p-3">
+                  <p className="text-[13px] font-semibold text-ink">{selectedReservation.reserver_name}</p>
+                  <p className="text-[12px] text-ink-soft">{selectedReservation.book_name}</p>
+                  {selectedReservation.book_sr_no && (
+                    <p className="font-mono text-[11px] text-ink-muted">SR: {selectedReservation.book_sr_no}</p>
+                  )}
+                  <div className="mt-2 grid grid-cols-3 gap-2 border-t border-glass-line pt-2">
+                    <div>
+                      <p className="text-[10.5px] font-semibold uppercase tracking-[0.06em] text-ink-muted">Issued</p>
+                      <p className="text-[12px] font-semibold text-ink">{formatDate(selectedReservation.issue_date)}</p>
+                    </div>
+                    <div>
+                      <p className="text-[10.5px] font-semibold uppercase tracking-[0.06em] text-ink-muted">Due now</p>
+                      <p className="text-[12px] font-semibold text-ink line-through decoration-ink-muted/60">{formatDate(selectedReservation.due_date)}</p>
+                    </div>
+                    <div>
+                      <p className="text-[10.5px] font-semibold uppercase tracking-[0.06em] text-sky-700">New due</p>
+                      <p className="text-[12px] font-semibold text-sky-700">{check.ok ? formatDate(check.newDueDate) : '-'}</p>
+                    </div>
+                  </div>
+                </div>
+                <p className="text-[11.5px] leading-snug text-ink-muted">
+                  The book stays with the student. Extending is possible on or before the due date;
+                  once a book is late, record the return and fine instead.
+                </p>
+              </div>
+
+              <div className="flex gap-2 border-t border-glass-line px-5 py-3">
+                <button
+                  onClick={() => {
+                    setShowExtendModal(false)
+                    setSelectedReservation(null)
+                  }}
+                  className={cn(ui.btnSecondary, 'flex-1')}
+                >
+                  Cancel
+                </button>
+                <button
+                  onClick={() => handleExtend(selectedReservation)}
+                  disabled={!check.ok || extending}
+                  className={cn(ui.btnPrimary, 'flex-1')}
+                >
+                  {extending ? 'Extending…' : `Extend ${LOAN_DAYS} days`}
                 </button>
               </div>
             </div>
