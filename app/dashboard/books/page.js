@@ -20,6 +20,17 @@ import {
   formatMoney,
   today
 } from '@/lib/librarySettings'
+import {
+  CAMPUSES,
+  parseSrNo,
+  formatSrNo,
+  isValidSrNumber,
+  compareSrNo,
+  nextSrNumber,
+  srNoKey
+} from '@/lib/srNo'
+
+const EMPTY_FORM = { name: '', author: '', department: '', edition: '', campus: '', sr_number: '', status: 'Available' }
 
 export default function BooksPage() {
   const [loading, setLoading] = useState(true)
@@ -34,14 +45,8 @@ export default function BooksPage() {
   const [searchQuery, setSearchQuery] = useState('')
   const [showFilters, setShowFilters] = useState(false)
   const [showActions, setShowActions] = useState(false)
-  const [formData, setFormData] = useState({
-    name: '',
-    author: '',
-    department: '',
-    edition: '',
-    sr_no: '',
-    status: 'Available'
-  })
+  const [formData, setFormData] = useState(EMPTY_FORM)
+  const [saving, setSaving] = useState(false)
   const [showBulkImportModal, setShowBulkImportModal] = useState(false)
   const [importFile, setImportFile] = useState(null)
   const [importPreview, setImportPreview] = useState([])
@@ -171,12 +176,38 @@ export default function BooksPage() {
 
   async function handleSubmit(e) {
     e.preventDefault()
+    if (saving) return
 
+    // The Sr No is the number written inside the book: UOS gets ".u", TUB stays plain.
+    if (!formData.campus) {
+      toast.error('Choose whether this is a UOS or a TUB book')
+      return
+    }
+    if (!isValidSrNumber(formData.sr_number)) {
+      toast.error('Sr No must be the number written in the book, e.g. 173 (a second copy: 173-2)')
+      return
+    }
+    const srNo = formatSrNo(formData.campus, formData.sr_number)
+    const oldSrNo = editingBook?.sr_no ? String(editingBook.sr_no).trim() : ''
+
+    setSaving(true)
     try {
       // Get current user from localStorage
       const userSession = localStorage.getItem('library_user')
       const user = userSession ? JSON.parse(userSession) : null
       const userId = user?.id
+
+      // No two books may share a Sr No. Ask the database, not just the loaded list.
+      if (srNo !== oldSrNo) {
+        let dupQuery = supabase.from('books').select('id, name').ilike('sr_no', srNo).limit(1)
+        if (editingBook) dupQuery = dupQuery.neq('id', editingBook.id)
+        const { data: dup, error: dupError } = await dupQuery
+        if (dupError) throw dupError
+        if (dup?.length) {
+          toast.error(`Sr No ${srNo} is already used by "${dup[0].name}"`)
+          return
+        }
+      }
 
       // Prepare book data with proper null handling
       const bookData = {
@@ -184,7 +215,7 @@ export default function BooksPage() {
         author: formData.author || null,
         department: formData.department,
         edition: formData.edition || null,
-        sr_no: formData.sr_no || null,
+        sr_no: srNo,
         status: formData.status
       }
 
@@ -195,6 +226,18 @@ export default function BooksPage() {
           .eq('id', editingBook.id)
 
         if (error) throw error
+
+        // Reservations keep their own copy of the Sr No: move them to the new one.
+        if (srNo !== oldSrNo && editingBook.book_id) {
+          const res = await fetch('/api/books/sr-no', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ book_id: editingBook.book_id, old_sr_no: oldSrNo, new_sr_no: srNo })
+          })
+          if (!res.ok) {
+            toast.error('Book saved, but its reservations still show the old Sr No. Please try saving again.')
+          }
+        }
         toast.success('Book updated successfully!')
       } else {
         // Insert new book with uploaded_by field
@@ -211,11 +254,13 @@ export default function BooksPage() {
 
       setShowModal(false)
       setEditingBook(null)
-      setFormData({ name: '', author: '', department: '', edition: '', sr_no: '', status: 'Available' })
+      setFormData(EMPTY_FORM)
       fetchBooks()
     } catch (error) {
       console.error('Error saving book:', error)
       toast.error('Failed to save book')
+    } finally {
+      setSaving(false)
     }
   }
 
@@ -326,12 +371,14 @@ export default function BooksPage() {
 
   function openEditModal(book) {
     setEditingBook(book)
+    const { campus, number } = parseSrNo(book.sr_no)
     setFormData({
       name: book.name,
-      author: book.author,
+      author: book.author || '',
       department: book.department,
       edition: book.edition || '',
-      sr_no: book.sr_no || '',
+      campus,
+      sr_number: number,
       status: book.status
     })
     setShowModal(true)
@@ -363,6 +410,9 @@ export default function BooksPage() {
           const edition = row.edition || row.Edition || ''
           const sr_no = row['sr-no'] || row['sr_no'] || row['Sr-No'] || row['Sr_No'] || row['Serial Number'] || row['serial_number'] || row.srno || row.SrNo || ''
           const status = row.status || row.Status || 'Available'
+          const campusCell = String(row.campus || row.Campus || '').trim().toUpperCase()
+          const campus = campusCell.startsWith('U') ? 'UOS' : campusCell.startsWith('T') ? 'TUB' : ''
+          const rawSr = sr_no ? String(sr_no).trim() : ''
 
           return {
             rowIndex: index + 2, // Excel rows start at 1, plus header
@@ -370,7 +420,8 @@ export default function BooksPage() {
             author: String(author).trim(),
             department: String(department).trim(),
             edition: String(edition).trim(),
-            sr_no: sr_no ? String(sr_no).trim() : '',
+            // With a campus column, "173" + UOS becomes "173.u". Without one, the Sr No is used as written.
+            sr_no: campus ? formatSrNo(campus, rawSr) : rawSr,
             status: status === 'Allocated' ? 'Allocated' : 'Available'
           }
         }).filter(row => row.name) // Filter out empty rows
@@ -396,6 +447,10 @@ export default function BooksPage() {
     const errors = []
     const validBooks = []
 
+    // Sr Nos already in the library, to stop a second book taking one
+    const usedSrNos = new Map(books.map(b => [srNoKey(b.sr_no), b.name]))
+    const fileSrNos = new Map()
+
     // Validate each row
     importPreview.forEach((book) => {
       const rowErrors = []
@@ -405,6 +460,20 @@ export default function BooksPage() {
       }
       if (!book.department) {
         rowErrors.push('Department is required')
+      }
+      if (!book.sr_no) {
+        rowErrors.push('Sr No is required (the number written in the book)')
+      } else if (!isValidSrNumber(book.sr_no)) {
+        rowErrors.push(`Sr No "${book.sr_no}" should look like 173.u (UOS) or 1095 (TUB)`)
+      } else {
+        const key = srNoKey(book.sr_no)
+        if (usedSrNos.has(key)) {
+          rowErrors.push(`Sr No ${book.sr_no} is already used by "${usedSrNos.get(key)}"`)
+        } else if (fileSrNos.has(key)) {
+          rowErrors.push(`Sr No ${book.sr_no} is also on row ${fileSrNos.get(key)} of this file`)
+        } else {
+          fileSrNos.set(key, book.rowIndex)
+        }
       }
 
       if (rowErrors.length > 0) {
@@ -497,12 +566,8 @@ export default function BooksPage() {
         (book.sr_no || '').toString().toLowerCase().includes(query)
       )
     })
-    .sort((a, b) => {
-      // Sort by sr_no in ascending order
-      const srNoA = a.sr_no ? parseInt(a.sr_no) : Number.MAX_SAFE_INTEGER
-      const srNoB = b.sr_no ? parseInt(b.sr_no) : Number.MAX_SAFE_INTEGER
-      return srNoA - srNoB
-    })
+    // UOS books (1.u, 2.u …) first, then TUB books (1, 2 …), each in number order
+    .sort((a, b) => compareSrNo(a.sr_no, b.sr_no))
 
   // Pagination calculations
   const totalPages = Math.ceil(filteredBooks.length / itemsPerPage)
@@ -610,7 +675,7 @@ export default function BooksPage() {
               <button
                 onClick={() => {
                   setEditingBook(null)
-                  setFormData({ name: '', author: '', department: '', edition: '', sr_no: '', status: 'Available' })
+                  setFormData(EMPTY_FORM)
                   setShowModal(true)
                 }}
                 className={cn(ui.btnPrimary, 'w-9 px-0')}
@@ -640,7 +705,7 @@ export default function BooksPage() {
               <button
                 onClick={() => {
                   setEditingBook(null)
-                  setFormData({ name: '', author: '', department: '', edition: '', sr_no: '', status: 'Available' })
+                  setFormData(EMPTY_FORM)
                   setShowModal(true)
                 }}
                 className={ui.btnPrimary}
@@ -964,7 +1029,7 @@ export default function BooksPage() {
           onClose={() => {
             setShowModal(false)
             setEditingBook(null)
-            setFormData({ name: '', author: '', department: '', edition: '', sr_no: '', status: 'Available' })
+            setFormData(EMPTY_FORM)
           }}
           title={editingBook ? 'Edit Book Details' : 'Add New Book'}
           icon={BookOpen}
@@ -976,7 +1041,7 @@ export default function BooksPage() {
                 onClick={() => {
                   setShowModal(false)
                   setEditingBook(null)
-                  setFormData({ name: '', author: '', department: '', edition: '', sr_no: '', status: 'Available' })
+                  setFormData(EMPTY_FORM)
                 }}
                 className={ui.btnSecondary}
               >
@@ -985,9 +1050,10 @@ export default function BooksPage() {
               <button
                 type="submit"
                 form="book-form"
+                disabled={saving}
                 className={ui.btnPrimary}
               >
-                {editingBook ? 'Update Book' : 'Add Book'}
+                {saving ? 'Saving…' : editingBook ? 'Update Book' : 'Add Book'}
               </button>
             </>
           }
@@ -1036,31 +1102,88 @@ export default function BooksPage() {
               />
             </div>
 
-            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-              <div>
-                <label className={ui.label}>
-                  Edition
-                </label>
-                <input
-                  type="text"
-                  value={formData.edition}
-                  onChange={(e) => setFormData({ ...formData, edition: e.target.value })}
-                  className={ui.input}
-                  placeholder="e.g., 1st Edition, 2nd Edition"
-                />
+            <div>
+              <label className={ui.label}>
+                Edition
+              </label>
+              <input
+                type="text"
+                value={formData.edition}
+                onChange={(e) => setFormData({ ...formData, edition: e.target.value })}
+                className={ui.input}
+                placeholder="e.g., 1st Edition, 2nd Edition"
+              />
+            </div>
+
+            <div className="rounded-xl border border-glass-line bg-surface/50 p-3">
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                <div>
+                  <label className={ui.label}>
+                    Campus *
+                  </label>
+                  <Select
+                    variant="field"
+                    required
+                    label="Campus"
+                    placeholder="UOS or TUB?"
+                    value={formData.campus}
+                    onChange={(v) => setFormData({ ...formData, campus: v })}
+                    options={CAMPUSES}
+                  />
+                </div>
+
+                <div>
+                  <label className={ui.label}>
+                    Sr No (written in the book) *
+                  </label>
+                  <div className="relative">
+                    <input
+                      type="text"
+                      required
+                      inputMode="numeric"
+                      value={formData.sr_number}
+                      onChange={(e) => setFormData({ ...formData, sr_number: e.target.value.replace(/\.u$/i, '') })}
+                      className={cn(ui.input, formData.campus === 'UOS' && 'pr-9')}
+                      placeholder={formData.campus === 'TUB' ? 'e.g. 1095' : 'e.g. 173'}
+                    />
+                    {formData.campus === 'UOS' && (
+                      <span className="pointer-events-none absolute inset-y-0 right-3 flex items-center text-[13px] font-semibold text-brand-600">
+                        .u
+                      </span>
+                    )}
+                  </div>
+                </div>
               </div>
 
-              <div>
-                <label className={ui.label}>
-                  Serial Number
-                </label>
-                <input
-                  type="text"
-                  value={formData.sr_no}
-                  onChange={(e) => setFormData({ ...formData, sr_no: e.target.value })}
-                  className={ui.input}
-                  placeholder="Enter serial number"
-                />
+              <div className="mt-2 space-y-1 text-[11.5px] leading-snug text-ink-muted">
+                <p>
+                  Type the <strong className="text-ink">Acc. No written inside the book</strong>.
+                  UOS books are saved with <strong className="text-ink">.u</strong> (173 → 173.u);
+                  TUB books stay a plain number (1095). A second copy with the same number: 173-2.
+                </p>
+                {formData.campus && (
+                  <p>
+                    Saved as{' '}
+                    <strong className="font-mono text-ink">
+                      {formatSrNo(formData.campus, formData.sr_number) || '—'}
+                    </strong>
+                    {!editingBook && (
+                      <>
+                        {' · '}Next unused {formData.campus} number:{' '}
+                        <button
+                          type="button"
+                          onClick={() => setFormData({ ...formData, sr_number: nextSrNumber(books, formData.campus) })}
+                          className="font-mono font-semibold text-brand-600 underline-offset-2 hover:underline"
+                        >
+                          {formatSrNo(formData.campus, nextSrNumber(books, formData.campus))}
+                        </button>
+                      </>
+                    )}
+                  </p>
+                )}
+                {formData.sr_number && !isValidSrNumber(formData.sr_number) && (
+                  <p className="font-medium text-rose-600">Use digits only, e.g. 173, or 173-2 for a second copy.</p>
+                )}
               </div>
             </div>
 
@@ -1254,8 +1377,12 @@ export default function BooksPage() {
                   <strong className="text-ink">edition</strong> - Edition (optional)
                 </li>
                 <li className="flex items-center gap-2">
+                  <span className="size-1.5 rounded-full bg-brand-500"></span>
+                  <strong className="text-ink">sr_no</strong> - Number written in the book (required): 173.u for UOS, 1095 for TUB
+                </li>
+                <li className="flex items-center gap-2">
                   <span className="size-1.5 rounded-full bg-slate-400"></span>
-                  <strong className="text-ink">sr_no</strong> - Serial Number (optional)
+                  <strong className="text-ink">campus</strong> - UOS or TUB (optional; with UOS, 173 is saved as 173.u)
                 </li>
                 <li className="flex items-center gap-2">
                   <span className="size-1.5 rounded-full bg-slate-400"></span>
